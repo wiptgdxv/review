@@ -1,0 +1,187 @@
+name: review
+
+# 评价中台依赖的中间件一键启动
+# 启动: docker compose -f deploy/docker-compose.yml up -d
+# 关闭: docker compose -f deploy/docker-compose.yml down
+# 关闭并清除数据: docker compose -f deploy/docker-compose.yml down -v
+
+services:
+
+  mysql:
+    image: mysql:8.0
+    container_name: review-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: "123456"
+      MYSQL_DATABASE: "review-service"
+      TZ: Asia/Shanghai
+    command:
+      - --default-authentication-plugin=mysql_native_password
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --server-id=1
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      # 1) 创建 canal 账号 -> 2) 业务建表脚本（review.sql 没有 USE 语句，靠 MYSQL_DATABASE 默认连进 review-service）
+      - ./mysql/init/01-canal-user.sql:/docker-entrypoint-initdb.d/01-canal-user.sql:ro
+      - ../review-service/review.sql:/docker-entrypoint-initdb.d/02-review.sql:ro
+    networks: [review-net]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p123456"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: review-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    networks: [review-net]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  consul:
+    image: hashicorp/consul:1.18
+    container_name: consul
+    restart: unless-stopped
+    command: ["agent", "-dev", "-client=0.0.0.0"]
+    ports:
+      - "8500:8500"
+    volumes:
+      - consul-data:/consul/data
+    networks: [review-net]
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.3.2
+    container_name: zoo1
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_SERVER_ID: 1
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_SERVERS: "zoo1:2888:3888"
+    ports:
+      - "2181:2181"
+    volumes:
+      - zk-data:/var/lib/zookeeper/data
+      - zk-log:/var/lib/zookeeper/log
+    networks: [review-net]
+
+  kafka:
+    image: confluentinc/cp-kafka:7.3.2
+    container_name: kafka1
+    hostname: kafka1
+    restart: unless-stopped
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: "zoo1:2181"
+      # 三套监听器：容器间(INTERNAL)、宿主机(EXTERNAL)、旧版 docker host(DOCKER)
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:19092,EXTERNAL://0.0.0.0:9092,DOCKER://0.0.0.0:29092"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka1:19092,EXTERNAL://127.0.0.1:9092,DOCKER://host.docker.internal:29092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,DOCKER:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "INTERNAL"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTHORIZER_CLASS_NAME: "kafka.security.authorizer.AclAuthorizer"
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "true"
+      KAFKA_JMX_PORT: 9999
+      KAFKA_JMX_HOSTNAME: "127.0.0.1"
+    ports:
+      - "9092:9092"     # 宿主机连接用
+      - "29092:29092"   # host.docker.internal 兼容端口
+      - "9999:9999"     # JMX
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    networks: [review-net]
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    restart: unless-stopped
+    depends_on:
+      - kafka
+    environment:
+      DYNAMIC_CONFIG_ENABLED: "true"
+      KAFKA_CLUSTERS_0_NAME: "review"
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "kafka1:19092"
+    ports:
+      - "8080:8080"
+    networks: [review-net]
+
+  canal-server:
+    image: canal/canal-server:v1.1.7
+    container_name: canal-server
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+    ports:
+      - "11111:11111"
+    volumes:
+      - ./canal/conf/canal.properties:/home/admin/canal-server/conf/canal.properties:ro
+      - ./canal/conf/example/instance.properties:/home/admin/canal-server/conf/example/instance.properties:ro
+    networks: [review-net]
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.9.1
+    container_name: elasticsearch
+    restart: unless-stopped
+    environment:
+      node.name: elasticsearch
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    networks: [review-net]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200 >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.9.1
+    container_name: kibana
+    restart: unless-stopped
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    environment:
+      ELASTICSEARCH_HOSTS: "http://elasticsearch:9200"
+    ports:
+      - "5601:5601"
+    networks: [review-net]
+
+networks:
+  review-net:
+    driver: bridge
+
+volumes:
+  mysql-data:
+  redis-data:
+  consul-data:
+  zk-data:
+  zk-log:
+  kafka-data:
+  es-data:
